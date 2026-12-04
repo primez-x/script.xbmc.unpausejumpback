@@ -13,25 +13,50 @@ The add-on supports multiple jumpback modes, with configurable timing:
 
 """
 
-import xbmc
+import threading
 import time
-from typing import Optional
-from bossanova808.logger import Logger
-from bossanova808.utilities import get_setting, get_setting_as_bool
 
-player: Optional['MyPlayer'] = None
-kodi_monitor: Optional['MyMonitor'] = None
+import xbmc
+import xbmcaddon
+from bossanova808.logger import Logger
+
+player: 'MyPlayer | None' = None
+kodi_monitor: 'MyMonitor | None' = None
+
+# Fallback values (the settings.xml defaults) used if a setting cannot be read with its declared type
+_BOOL_DEFAULTS = {
+    'jumpbackonresume': True,
+    'jumpbackonplaybackstarted': True,
+    'ExcludeLiveTV': False,
+    'ExcludeHTTP': False,
+    'ExcludePathOption': False,
+    'ExcludePathOption2': False,
+    'ExcludePathOption3': False,
+}
+_INT_DEFAULTS = {
+    'jumpbacksecs': 4,
+    'waitforjumpback': 10,
+    'jumpbacksecsfwdx2': 2,
+    'jumpbacksecsfwdx4': 4,
+    'jumpbacksecsfwdx8': 8,
+    'jumpbacksecsfwdx16': 16,
+    'jumpbacksecsfwdx32': 32,
+    'jumpbacksecsrwdx2': 2,
+    'jumpbacksecsrwdx4': 4,
+    'jumpbacksecsrwdx8': 8,
+    'jumpbacksecsrwdx16': 16,
+    'jumpbacksecsrwdx32': 32,
+}
+_SPEEDS = (2, 4, 8, 16, 32)
 
 
 def run():
     """
     Main entry point for the add-on.
 
-    Initialises the logger, creates player and monitor instances, and runs
-    the main monitoring loop. Handles cleanup on exit or abort signals.
-
-    The function will continue running until Kodi signals an abort request
-    or an exception occurs.
+    Initialises the logger, creates player and monitor instances, and waits
+    for Kodi's abort request. Kodi delivers the player and monitor callbacks
+    while the main thread waits. Cleans up on exit or abort signals.
     """
     global player
     global kodi_monitor
@@ -40,24 +65,40 @@ def run():
     try:
         kodi_monitor = MyMonitor()
         player = MyPlayer()
-        while not kodi_monitor.abortRequested():
-            if kodi_monitor.waitForAbort(1):
-                break
+        kodi_monitor.waitForAbort()
     except Exception as e:
         Logger.error(f'Unhandled exception in run(): {e}')
         raise
     finally:
+        if player is not None:
+            player.reset_playback_state()
         Logger.stop()
         player = None
         kodi_monitor = None
 
 
-def _get_int_setting(key: str, default: int = 0) -> int:
+def _read_bool(addon: xbmcaddon.Addon, key: str) -> bool:
     try:
-        return int(float(get_setting(key)))
-    except (TypeError, ValueError):
-        Logger.debug(f"Invalid/missing setting '{key}', defaulting to {default}")
-        return default
+        return addon.getSettingBool(key)
+    except Exception:
+        Logger.debug(f"Invalid/missing setting '{key}', defaulting to {_BOOL_DEFAULTS[key]}")
+        return _BOOL_DEFAULTS[key]
+
+
+def _read_int(addon: xbmcaddon.Addon, key: str) -> int:
+    try:
+        return addon.getSettingInt(key)
+    except Exception:
+        Logger.debug(f"Invalid/missing setting '{key}', defaulting to {_INT_DEFAULTS[key]}")
+        return _INT_DEFAULTS[key]
+
+
+def _read_path(addon: xbmcaddon.Addon, key: str) -> str:
+    try:
+        return addon.getSettingString(key).strip()
+    except Exception:
+        Logger.debug(f"Invalid/missing setting '{key}', defaulting to empty")
+        return ''
 
 
 class MyPlayer(xbmc.Player):
@@ -65,7 +106,8 @@ class MyPlayer(xbmc.Player):
     Custom Kodi Player class that handles unpause jumpback functionality.
 
     This class extends xbmc.Player to provide automatic jumpback functionality
-    when playback is resumed after being paused, fast-forwarded, or rewound.
+    when video playback is resumed after being paused, fast-forwarded, or rewound.
+    Audio playback is ignored before any other Kodi player call is made.
 
     The class supports multiple jumpback modes:
     - Jump back on resume: Seeks backward when playback resumes after pause
@@ -80,43 +122,32 @@ class MyPlayer(xbmc.Player):
         """
         Initialize the MyPlayer instance.
 
-        Sets up all configuration variables and loads settings from Kodi's
+        Sets up all state variables and loads settings from Kodi's
         add-on configuration.
         """
         super().__init__()
         Logger.debug('MyPlayer - init')
 
-        # Jumpback behavior settings
-        self.jump_back_on_resume = False
-        self.jump_back_on_playback_started = False
-        self.paused_time = 0
+        # Playback state
+        self.paused_time = 0.0
+        self.last_playback_speed = 1
+
+        # On-Pause mode timer state: the generation counter invalidates a timer that fires after a cancel
+        self._timer_lock = threading.Lock()
+        self._pause_timer = None
+        self._pause_generation = 0
+
+        # Settings (filled by load_settings)
+        self.jump_back_on_resume = True
+        self.jump_back_on_playback_started = True
         self.jump_back_secs_after_pause = 0
-        self.last_playback_speed = 0
         self.wait_for_jumpback = 0
-
-        # Fast-forward jumpback settings
-        self.jump_back_secs_after_fwd_x2 = 0
-        self.jump_back_secs_after_fwd_x4 = 0
-        self.jump_back_secs_after_fwd_x8 = 0
-        self.jump_back_secs_after_fwd_x16 = 0
-        self.jump_back_secs_after_fwd_x32 = 0
-
-        # Rewind jumpback settings
-        self.jump_back_secs_after_rwd_x2 = 0
-        self.jump_back_secs_after_rwd_x4 = 0
-        self.jump_back_secs_after_rwd_x8 = 0
-        self.jump_back_secs_after_rwd_x16 = 0
-        self.jump_back_secs_after_rwd_x32 = 0
-
-        # Exclusion settings
-        self.exclude_live_tv = True
-        self.exclude_http = True
-        self.excluded_path_1_enabled = None
-        self.excluded_path_2_enabled = None
-        self.excluded_path_3_enabled = None
-        self.excluded_path_1 = None
-        self.excluded_path_2 = None
-        self.excluded_path_3 = None
+        self._fwd_deltas = {}
+        self._rwd_deltas = {}
+        self.exclude_live_tv = False
+        self.exclude_http = False
+        self._excluded_paths = ()
+        self._has_exclusions = False
 
         self.load_settings()
 
@@ -124,34 +155,33 @@ class MyPlayer(xbmc.Player):
         """
         Load and cache settings from Kodi's add-on settings.
 
-        Retrieves all jumpback configuration options, exclusion settings,
-        and timing parameters from the add-on settings and caches them
-        for performance during playback events.
+        Reads every setting through one short-lived add-on handle, so the values
+        are current after a settings change. Precomputes the FF/RW jump tables
+        and the exclusion data that the playback callbacks use.
 
         Logs the current jumpback mode after loading settings.
         """
-        self.jump_back_on_resume = get_setting_as_bool('jumpbackonresume')
-        self.jump_back_on_playback_started = get_setting_as_bool('jumpbackonplaybackstarted')
-        self.jump_back_secs_after_pause = _get_int_setting("jumpbacksecs", default=0)
-        self.jump_back_secs_after_fwd_x2 = _get_int_setting("jumpbacksecsfwdx2", default=0)
-        self.jump_back_secs_after_fwd_x4 = _get_int_setting("jumpbacksecsfwdx4", default=0)
-        self.jump_back_secs_after_fwd_x8 = _get_int_setting("jumpbacksecsfwdx8", default=0)
-        self.jump_back_secs_after_fwd_x16 = _get_int_setting("jumpbacksecsfwdx16", default=0)
-        self.jump_back_secs_after_fwd_x32 = _get_int_setting("jumpbacksecsfwdx32", default=0)
-        self.jump_back_secs_after_rwd_x2 = _get_int_setting("jumpbacksecsrwdx2", default=0)
-        self.jump_back_secs_after_rwd_x4 = _get_int_setting("jumpbacksecsrwdx4", default=0)
-        self.jump_back_secs_after_rwd_x8 = _get_int_setting("jumpbacksecsrwdx8", default=0)
-        self.jump_back_secs_after_rwd_x16 = _get_int_setting("jumpbacksecsrwdx16", default=0)
-        self.jump_back_secs_after_rwd_x32 = _get_int_setting("jumpbacksecsrwdx32", default=0)
-        self.wait_for_jumpback = _get_int_setting("waitforjumpback", default=0)
-        self.exclude_live_tv = get_setting_as_bool('ExcludeLiveTV')
-        self.exclude_http = get_setting_as_bool('ExcludeHTTP')
-        self.excluded_path_1_enabled = get_setting_as_bool('ExcludePathOption')
-        self.excluded_path_2_enabled = get_setting_as_bool('ExcludePathOption2')
-        self.excluded_path_3_enabled = get_setting_as_bool('ExcludePathOption3')
-        self.excluded_path_1 = get_setting('ExcludePath')
-        self.excluded_path_2 = get_setting('ExcludePath2')
-        self.excluded_path_3 = get_setting('ExcludePath3')
+        addon = xbmcaddon.Addon()
+
+        self.jump_back_on_resume = _read_bool(addon, 'jumpbackonresume')
+        self.jump_back_on_playback_started = _read_bool(addon, 'jumpbackonplaybackstarted')
+        self.jump_back_secs_after_pause = _read_int(addon, 'jumpbacksecs')
+        self.wait_for_jumpback = _read_int(addon, 'waitforjumpback')
+        self._fwd_deltas = {speed: _read_int(addon, f'jumpbacksecsfwdx{speed}') for speed in _SPEEDS}
+        self._rwd_deltas = {speed: _read_int(addon, f'jumpbacksecsrwdx{speed}') for speed in _SPEEDS}
+
+        self.exclude_live_tv = _read_bool(addon, 'ExcludeLiveTV')
+        self.exclude_http = _read_bool(addon, 'ExcludeHTTP')
+        excluded_paths = []
+        for option, path_key in (('ExcludePathOption', 'ExcludePath'),
+                                 ('ExcludePathOption2', 'ExcludePath2'),
+                                 ('ExcludePathOption3', 'ExcludePath3')):
+            if _read_bool(addon, option):
+                path = _read_path(addon, path_key)
+                if path:
+                    excluded_paths.append(path)
+        self._excluded_paths = tuple(excluded_paths)
+        self._has_exclusions = self.exclude_live_tv or self.exclude_http or bool(self._excluded_paths)
 
         if self.jump_back_on_resume:
             Logger.info(f'Settings loaded, jump back set to: On Resume with a jump back of {self.jump_back_secs_after_pause} seconds')
@@ -176,28 +206,88 @@ class MyPlayer(xbmc.Player):
         if not full_path:
             return True
 
-        Logger.info(f"Checking exclusion for: '{full_path}'.")
-
-        if full_path.startswith("pvr://") and self.exclude_live_tv:
+        if self.exclude_live_tv and full_path.startswith("pvr://"):
             Logger.info("Video is playing via Live TV, which is set as an excluded location.")
             return True
 
-        if full_path.startswith(("http://", "https://")) and self.exclude_http:
+        if self.exclude_http and full_path.startswith(("http://", "https://")):
             Logger.info("Video is playing via HTTP source, which is set as an excluded location.")
             return True
 
-        if self.excluded_path_1_enabled and self.excluded_path_1 and self.excluded_path_1 in full_path:
-            Logger.info(f"Video is playing from '{self.excluded_path_1}', which is set as excluded path 1.")
-            return True
-        if self.excluded_path_2_enabled and self.excluded_path_2 and self.excluded_path_2 in full_path:
-            Logger.info(f"Video is playing from '{self.excluded_path_2}', which is set as excluded path 2.")
-            return True
-        if self.excluded_path_3_enabled and self.excluded_path_3 and self.excluded_path_3 in full_path:
-            Logger.info(f"Video is playing from '{self.excluded_path_3}', which is set as excluded path 3.")
+        for excluded_path in self._excluded_paths:
+            if excluded_path in full_path:
+                Logger.info(f"Video is playing from '{excluded_path}', which is set as an excluded path.")
+                return True
+
+        Logger.debug(f"Not excluded: '{full_path}'")
+        return False
+
+    def _playing_file_is_excluded(self) -> bool:
+        """
+        Return True if the playing file matches an exclusion rule, or if no file is playing.
+        Makes no Kodi call when no exclusion is configured.
+        """
+        if not self._has_exclusions:
+            return False
+        try:
+            return self.is_excluded(self.getPlayingFile())
+        except RuntimeError:
+            Logger.debug('No file is playing, could not getPlayingFile()')
             return True
 
-        Logger.info(f"Not excluded: '{full_path}'")
-        return False
+    def _get_time(self) -> float:
+        """Return the playback position in seconds, or -1.0 if nothing is playing."""
+        try:
+            return self.getTime()
+        except RuntimeError:
+            Logger.debug('No file is playing, could not getTime()')
+            return -1.0
+
+    def _seek(self, seconds: float) -> bool:
+        """Seek to the given position. Return False if playback ended first."""
+        try:
+            self.seekTime(seconds)
+            return True
+        except RuntimeError:
+            Logger.debug('No file is playing, could not seekTime()')
+            return False
+
+    def _cancel_pause_timer(self):
+        """Cancel any armed On-Pause jumpback timer and invalidate one that is already firing."""
+        with self._timer_lock:
+            self._pause_generation += 1
+            timer = self._pause_timer
+            self._pause_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def reset_playback_state(self):
+        """Cancel any pending On-Pause jumpback and clear the pause and speed tracking."""
+        self._cancel_pause_timer()
+        self.paused_time = 0.0
+        self.last_playback_speed = 1
+
+    def _jump_back_while_paused(self, generation: int):
+        """
+        Perform the On-Pause mode jumpback. Runs from the timer thread, or directly when there is no wait.
+        Does nothing if the pause was resumed, stopped or replaced after the timer was armed.
+        """
+        with self._timer_lock:
+            if generation != self._pause_generation:
+                return
+            self._pause_timer = None
+        if not self.isPlayingVideo():
+            return
+        current_time = self._get_time()
+        if current_time <= 0:
+            return
+        jump_back_secs = self.jump_back_secs_after_pause
+        if current_time > jump_back_secs:
+            if self._seek(current_time - jump_back_secs):
+                Logger.info(f'Playback paused - jumped back {jump_back_secs}s to: {int(current_time - jump_back_secs)} seconds')
+        elif self._seek(0):
+            # Paused within the jump back window - round off to the very start instead of not seeking at all
+            Logger.info('Playback paused near the start of the video - jumped back to 0:00 instead')
 
     def onPlayBackResumed(self):
         """
@@ -207,156 +297,120 @@ class MyPlayer(xbmc.Player):
         behaviour where the pause position remains where the user actually paused,
         which is usually the desired behaviour.
 
-        When jump_back_on_resume is enabled:
-        - Checks exclusion settings for the current file
-        - Performs jumpback if conditions are met (sufficient pause time, etc.)
-        - Resets the paused_time tracking variable
+        When jump_back_on_resume is enabled, seeks back if the video was paused
+        for longer than the wait setting and the file is not excluded.
 
-        When jump_back_on_resume is disabled:
-        - Cancels any pending alarm-based jumpback operations
+        When jump_back_on_resume is disabled, cancels any pending On-Pause jumpback.
         """
-        Logger.info(f'onPlayBackResumed with jump_back_on_resume: {self.jump_back_on_resume}')
+        if not self.jump_back_on_resume:
+            self._cancel_pause_timer()
+            return
 
-        if self.jump_back_on_resume:
+        paused_at = self.paused_time
+        self.paused_time = 0.0
+        if (self.jump_back_secs_after_pause <= 0
+                or paused_at <= 0.0
+                or (time.monotonic() - paused_at) <= self.wait_for_jumpback):
+            return
+        if not self.isPlayingVideo():
+            return
+        if self._playing_file_is_excluded():
+            return
 
-            if self.paused_time > 0:
-                Logger.info(f'Was paused for {int(time.time() - self.paused_time)} seconds.')
-
-            # Check for exclusion
-            try:
-                _filename = self.getPlayingFile()
-            except RuntimeError:
-                Logger.info('No file is playing, could not getPlayingFile(), stopping UnpauseJumpBack')
-                xbmc.executebuiltin('CancelAlarm(JumpbackPaused, true)')
-                return
-
-            if self.is_excluded(_filename):
-                Logger.info(f"Ignored because '{_filename}' is in exclusion settings.")
-                return
-
-            else:
-                # Handle jump back after pause
-                current_time = self.getTime()
-                if (self.jump_back_secs_after_pause != 0
-                        and self.isPlayingVideo()
-                        and current_time > 0
-                        and self.paused_time > 0
-                        and (time.time() - self.paused_time) > self.wait_for_jumpback):
-                    if current_time > self.jump_back_secs_after_pause:
-                        resume_time = current_time - self.jump_back_secs_after_pause
-                        self.seekTime(resume_time)
-                        Logger.info(f'Resumed, with {int(self.jump_back_secs_after_pause)}s jump back')
-                    else:
-                        # Paused within the jump back window - round off to the very start instead of not seeking at all
-                        self.seekTime(0)
-                        Logger.info('Resumed near the start of the video - jumping back to 0:00 instead')
-
-                self.paused_time = 0
-
-        # If we're not jumping back on resume, cancel any alarm set for manual resume
-        else:
-            Logger.info('Cancelling alarm - playback either resumed or stopped by the user.')
-            xbmc.executebuiltin('CancelAlarm(JumpbackPaused, true)')
+        current_time = self._get_time()
+        if current_time <= 0:
+            return
+        jump_back_secs = self.jump_back_secs_after_pause
+        if current_time > jump_back_secs:
+            if self._seek(current_time - jump_back_secs):
+                Logger.info(f'Resumed after {int(time.monotonic() - paused_at)}s pause, with {jump_back_secs}s jump back')
+        elif self._seek(0):
+            # Paused within the jump back window - round off to the very start instead of not seeking at all
+            Logger.info('Resumed near the start of the video - jumped back to 0:00 instead')
 
     def onPlayBackPaused(self):
         """
-        Handle playback pause events (alternative jumpback mode for low-power systems).
+        Handle playback pause events.
 
-        Called when playback is paused. Records the pause time and optionally
-        sets up alarm-based jumpback during the pause period.
+        In the default On-Resume mode, records the pause time only. The resume
+        callback does every other check.
 
-        For low-power systems, the add-on can be configured to perform the jumpback
-        during the pause period, which prevents jankiness on resume but has the
-        disadvantage that the paused image also jumps back.
-
-        Checks exclusion settings and sets up delayed jumpback via Kodi's AlarmClock
-        if jump_back_on_resume is disabled.
+        In the On-Pause mode (for low-power systems), arms a cancellable timer
+        that jumps back during the pause once the wait setting has elapsed.
+        This prevents jankiness on resume, but the paused image also jumps back.
         """
-        # Record when the pause was done
-        self.paused_time = time.time()
-        Logger.info(f'onPlayBackPaused. Time: {self.paused_time}')
-
-        try:
-            _filename = self.getPlayingFile()
-        except RuntimeError:
-            Logger.info('No file is playing, could not getPlayingFile(), stopping UnpauseJumpBack')
-            xbmc.executebuiltin('CancelAlarm(JumpbackPaused, true)')
+        if self.jump_back_on_resume:
+            if self.jump_back_secs_after_pause > 0 and self.isPlayingVideo():
+                self.paused_time = time.monotonic()
+            else:
+                self.paused_time = 0.0
             return
 
-        if self.is_excluded(_filename):
-            Logger.info(f'Playback paused - ignoring because [{_filename}] is in exclusion settings.')
+        self._cancel_pause_timer()
+        if self.jump_back_secs_after_pause <= 0 or not self.isPlayingVideo():
+            return
+        if self._playing_file_is_excluded():
             return
 
-        # For low-power systems, or simply if preferred by the user, perform jumpback during the paused period
-        # Prevents janky resume experience, but paused image also jumps back so if e.g. you're trying to read something, you'll lose the image
-        if not self.jump_back_on_resume and self.isPlayingVideo() and self.jump_back_secs_after_pause > 0:
-            current_time = self.getTime()
-            if current_time > self.jump_back_secs_after_pause:
-                jump_back_point = current_time - self.jump_back_secs_after_pause
-                Logger.info(f'Playback paused - jumping back {self.jump_back_secs_after_pause}s to: {int(jump_back_point)} seconds')
-                xbmc.executebuiltin(
-                    f'AlarmClock(JumpbackPaused, Seek(-{self.jump_back_secs_after_pause}), 00:00:{int(self.wait_for_jumpback):02d}, silent), silent)')
-            elif current_time > 0:
-                # Paused within the jump back window - round off to the very start instead of not seeking at all.
-                # Note: we deliberately seek back by -current_time (relative) rather than an absolute Seek(0),
-                # as Kodi's Seek builtin silently no-ops on a literal 0 argument when used with an AlarmClock, it seems
-                Logger.info('Playback paused near the start of the video - jumping back to 0:00 instead')
-                xbmc.executebuiltin(
-                    f'AlarmClock(JumpbackPaused, Seek(-{int(current_time) + 1}), 00:00:{int(self.wait_for_jumpback):02d}, silent), silent)')
+        with self._timer_lock:
+            generation = self._pause_generation
+            if self.wait_for_jumpback > 0:
+                timer = threading.Timer(self.wait_for_jumpback, self._jump_back_while_paused, args=(generation,))
+                timer.daemon = True
+                self._pause_timer = timer
+                timer.start()
+                return
+        self._jump_back_while_paused(generation)
 
     def onAVStarted(self):
         """
         Handle audio/video start events.
 
-        Called when audio/video playback starts. If jump_back_on_playback_started
-        is enabled, this method will perform a jumpback when playback begins from
-        a resume point (not from the beginning).
-
-        This is useful for situations where users want to jump back a bit when
-        resuming a previously watched video to catch up on context.
+        Resets the pause and speed tracking for the new item. If
+        jump_back_on_playback_started is enabled, jumps back when video playback
+        begins from a resume point (not from the beginning).
 
         Checks exclusion settings and only performs jumpback if the current
-        playback position is greater than zero (indicating a resume operation).
+        playback position is beyond the jump back amount.
         """
-        Logger.info('onAVStarted.')
+        self.reset_playback_state()
 
-        # If configured to jump back when playback starts from a resume point
-        if self.jump_back_on_playback_started:
+        if not (self.jump_back_on_playback_started and self.jump_back_secs_after_pause > 0):
+            return
+        if not self.isPlayingVideo():
+            return
 
-            try:
-                current_time = self.getTime()
-            except RuntimeError:
-                Logger.info('No file is playing, could not getTime(), stopping UnpauseJumpBack')
-                xbmc.executebuiltin('CancelAlarm(JumpbackPaused, true)')
-                return
+        # Note: unlike onPlayBackPaused/onPlayBackResumed, we deliberately do NOT round off to 0:00
+        # when current_time is within the jump back window here. Shortly after playback starts,
+        # Kodi can report a small non-zero getTime() that reflects real elapsed decode time rather
+        # than an actual saved resume bookmark (an old XBMC/Kodi timer quirk - see v2.3.1 changelog).
+        # Treating that as "resume near the start" causes a spurious seek-to-0 stutter on sources
+        # with a bit of startup latency (reported with the Play Random Videos add-on), even though
+        # the video was never actually resuming from a saved point.
+        current_time = self._get_time()
+        jump_back_secs = self.jump_back_secs_after_pause
+        if current_time <= jump_back_secs:
+            return
+        if self._playing_file_is_excluded():
+            return
 
-            Logger.info(f'Current playback time is {current_time}')
+        resume_time = current_time - jump_back_secs
+        if self._seek(resume_time):
+            Logger.info(f"Resumed playback from saved time: {int(current_time)} "
+                        f"with jump back seconds: {jump_back_secs}, "
+                        f"thus resume time: {int(resume_time)}")
 
-            # Check for exclusion
-            try:
-                _filename = self.getPlayingFile()
-            except RuntimeError:
-                Logger.info('No file is playing, could not getPlayingFile(), stopping UnpauseJumpBack')
-                xbmc.executebuiltin('CancelAlarm(JumpbackPaused, true)')
-                return
+    def onPlayBackStopped(self):
+        """Cancel any pending On-Pause jumpback and clear the playback tracking."""
+        self.reset_playback_state()
 
-            if self.is_excluded(_filename):
-                Logger.info(f"Ignored because '{_filename}' is in exclusion settings.")
-                return
-            else:
-                # Note: unlike onPlayBackPaused/onPlayBackResumed, we deliberately do NOT round off to 0:00
-                # when current_time is within the jump back window here. Shortly after playback starts,
-                # Kodi can report a small non-zero getTime() that reflects real elapsed decode time rather
-                # than an actual saved resume bookmark (an old XBMC/Kodi timer quirk - see v2.3.1 changelog).
-                # Treating that as "resume near the start" causes a spurious seek-to-0 stutter on sources
-                # with a bit of startup latency (reported with the Play Random Videos add-on), even though
-                # the video was never actually resuming from a saved point.
-                if 0 < self.jump_back_secs_after_pause < current_time:
-                    resume_time = current_time - self.jump_back_secs_after_pause
-                    Logger.info(f"Resuming playback from saved time: {int(current_time)} "
-                                f"with jump back seconds: {self.jump_back_secs_after_pause}, "
-                                f"thus resume time: {int(resume_time)}")
-                    self.seekTime(resume_time)
+    def onPlayBackEnded(self):
+        """Cancel any pending On-Pause jumpback and clear the playback tracking."""
+        self.reset_playback_state()
+
+    def onPlayBackError(self):
+        """Cancel any pending On-Pause jumpback and clear the playback tracking."""
+        self.reset_playback_state()
 
     def onPlayBackSpeedChanged(self, speed):
         """
@@ -377,52 +431,38 @@ class MyPlayer(xbmc.Player):
         """
         prev_speed = self.last_playback_speed
         self.last_playback_speed = speed
-        if speed == 1:  # Normal playback speed reached
-            abs_last_speed = abs(prev_speed)
-            # Only act if we actually FF/RW'd with a supported speed
-            if abs_last_speed not in (2, 4, 8, 16, 32):
-                return
-            try:
-                current_time = self.getTime()
-            except RuntimeError:
-                Logger.info('No file is playing, stopping UnpauseJumpBack')
-                xbmc.executebuiltin('CancelAlarm(JumpbackPaused, true)')
-                return
+        if speed != 1:
+            return
 
-            direction = -1 if prev_speed > 1 else 1  # fwd => jump back; rwd => jump forward
-            if direction == -1:
-                delta_map = {
-                    2: self.jump_back_secs_after_fwd_x2,
-                    4: self.jump_back_secs_after_fwd_x4,
-                    8: self.jump_back_secs_after_fwd_x8,
-                    16: self.jump_back_secs_after_fwd_x16,
-                    32: self.jump_back_secs_after_fwd_x32,
-                }
-            else:
-                delta_map = {
-                    2: self.jump_back_secs_after_rwd_x2,
-                    4: self.jump_back_secs_after_rwd_x4,
-                    8: self.jump_back_secs_after_rwd_x8,
-                    16: self.jump_back_secs_after_rwd_x16,
-                    32: self.jump_back_secs_after_rwd_x32,
-                }
-            delta = delta_map.get(abs_last_speed, 0)
-            if not delta:
-                return
+        # fwd => jump back; rwd => jump forward
+        if prev_speed > 1:
+            direction = -1
+            delta = self._fwd_deltas.get(prev_speed, 0)
+        else:
+            direction = 1
+            delta = self._rwd_deltas.get(-prev_speed, 0)
+        if not delta:
+            return
+        if not self.isPlayingVideo():
+            return
+        if self._playing_file_is_excluded():
+            return
 
-            resume_time = int(current_time + (delta * direction))
+        current_time = self._get_time()
+        if current_time < 0:
+            return
+        resume_time = max(0, int(current_time + (delta * direction)))
+        if direction == 1:
             # Clamp within stream bounds
             try:
                 total = int(self.getTotalTime())
                 if total > 0:
-                    resume_time = max(0, min(resume_time, total - 1))
-                else:
-                    resume_time = max(0, resume_time)
+                    resume_time = min(resume_time, total - 1)
             except (RuntimeError, TypeError, ValueError):
-                resume_time = max(0, resume_time)
+                pass
 
-            Logger.info(f'onPlayBackSpeedChanged: last_speed={prev_speed}, jump {"back" if direction == -1 else "forward"} {delta}s to {int(resume_time)}')
-            self.seekTime(resume_time)
+        if self._seek(resume_time):
+            Logger.info(f'onPlayBackSpeedChanged: last_speed={prev_speed}, jumped {"back" if direction == -1 else "forward"} {delta}s to {resume_time}')
 
 
 class MyMonitor(xbmc.Monitor):
